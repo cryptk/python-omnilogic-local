@@ -1,8 +1,11 @@
 {
   "recommendations": [
-      "ms-python.python",
-      "ms-python.mypy-type-checker",
-      "njpwerner.autodocstring",
-      "charliermarsh.ruff"
+    "ms-python.python",
+    "ms-python.mypy-type-checker",
+    "njpwerner.autodocstring",
+    "charliermarsh.ruff",
+    "openai.chatgpt",
+    "datakurre.devenv",
+    "sonarsource.sonarlint-vscode"
   ]
 }
