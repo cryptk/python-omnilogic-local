@@ -19,10 +19,11 @@ from xml.etree import ElementTree as ET
 
 import pytest
 
-from pyomnilogic_local.api.constants import OMNI_RETRANSMIT_COUNT
+from pyomnilogic_local.api.constants import BLOCK_MESSAGE_HEADER_OFFSET, OMNI_RETRANSMIT_COUNT
 from pyomnilogic_local.api.exceptions import OmniMessageFormatError, OmniTimeoutError
 from pyomnilogic_local.api.message import OmniLogicMessage
 from pyomnilogic_local.api.protocol import OmniLogicProtocol
+from pyomnilogic_local.models import ChlorinatorMeasurement
 from pyomnilogic_local.omnitypes import ClientType, MessageType
 
 # ============================================================================
@@ -799,3 +800,51 @@ async def test_wait_for_ack_cancels_pending_tasks() -> None:
 
     # After a successful send, all futures should be cleaned up from _ack_futures
     assert len(protocol._ack_futures) == 0
+
+
+@pytest.mark.asyncio
+async def test_receive_fragmented_chlorinator_measurement() -> None:
+    """Test a multi-part GetCHLORMeasurement response, whose LeadMessage has SourceOpId 1163.
+
+    Values are from a real controller, which splits this response into two blocks.
+    """
+    protocol = OmniLogicProtocol()
+    values = {
+        "VoltageHighByte": 0,
+        "VoltageLowByte": 201,
+        "CurrentHighByte": 0,
+        "CurrentLowByte": 0,
+        "CellTempHighByte": 2,
+        "CellTempLowByte": 196,
+        "BoardTempHighByte": 1,
+        "BoardTempLowByte": 163,
+        "InstantSaltLevelHighByte": 0,
+        "InstantSaltLevelLowByte": 0,
+        "AverageSaltLevelHighByte": 13,
+        "AverageSaltLevelLowByte": 172,
+    }
+    response = (
+        '<?xml version="1.0" encoding="UTF-8" ?><Response xmlns="http://nextgen.hayward.com/api"><Name>GetCHLORMeasurementRsp</Name>'
+        '<Parameters><Parameter name="PoolID" dataType="int">1</Parameter><Parameter name="ChlorID" dataType="int">28</Parameter>'
+        + "".join(f'<Parameter name="{name}" dataType="byte">{value}</Parameter>' for name, value in values.items())
+        + "</Parameters></Response>\x00"
+    ).encode()
+    lead_payload = (
+        '<?xml version="1.0" encoding="UTF-8" ?><Response xmlns="http://nextgen.hayward.com/api"><Name>LeadMessage</Name><Parameters>'
+        '<Parameter name="SourceOpId" dataType="int">1163</Parameter>'
+        f'<Parameter name="MsgSize" dataType="int">{len(response)}</Parameter>'
+        '<Parameter name="MsgBlockCount" dataType="int">2</Parameter><Parameter name="Type" dataType="int">5</Parameter></Parameters>'
+        "</Response>"
+    )
+    await protocol._receive_queue.put(OmniLogicMessage(100, MessageType.MSP_LEADMESSAGE, payload=lead_payload))
+    for msg_id, chunk in ((101, response[:1024]), (102, response[1024:])):
+        block = OmniLogicMessage(msg_id, MessageType.MSP_BLOCKMESSAGE)
+        block.payload = b"\x00" * BLOCK_MESSAGE_HEADER_OFFSET + chunk
+        await protocol._receive_queue.put(block)
+
+    data, compressed = await protocol._receive_response()
+    measurement = ChlorinatorMeasurement.load_xml(protocol._decode_payload(data, compressed))
+
+    assert measurement.chlorinator_id == 28
+    assert measurement.cell_temperature_f == pytest.approx(44.8)
+    assert measurement.average_salt_level == 3500
