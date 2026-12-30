@@ -398,6 +398,34 @@ async def test_async_set_heater_mode_generates_valid_xml() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode",
+    [
+        pytest.param(HeaterMode(99), id="unknown-mode"),
+        pytest.param(HeaterMode(-1), id="negative-unknown-mode"),
+        pytest.param(0, id="raw-integer"),
+        pytest.param(1.9, id="fractional-number"),
+        pytest.param(1.0, id="integral-float"),
+        pytest.param("COOLING", id="string"),
+        pytest.param(None, id="none"),
+        pytest.param(True, id="boolean"),
+        pytest.param(MessageType.ACK, id="different-enum"),
+    ],
+)
+async def test_async_set_heater_mode_rejects_invalid_modes(mode: Any) -> None:
+    """Reject invalid command modes before sending any controller message."""
+    api = OmniLogicAPI("controller.invalid")
+
+    with (
+        patch.object(api, "async_send", new_callable=AsyncMock) as mock_send,
+        pytest.raises(OmniValidationError, match="mode must be a declared HeaterMode member"),
+    ):
+        await api.async_set_heater_mode(pool_id=1, equipment_id=2, mode=mode)
+
+    mock_send.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_async_set_light_show_generates_valid_xml() -> None:
     """Test that async_set_light_show generates valid XML with correct enum values."""
     api = OmniLogicAPI("192.168.1.100")

@@ -76,7 +76,10 @@ class TolerantIntEnum(Enum):
             return None
         try:
             int_value = int(value)
-        except TypeError, ValueError:
+        except TypeError, ValueError, OverflowError:
+            return None
+        # Numeric inputs must be lossless: int(1.9) would silently select mode 1.
+        if not isinstance(value, (str, bytes, bytearray)) and value != int_value:
             return None
         if int_value in cls._value2member_map_:  # e.g. "15" arriving as a string
             return cls._value2member_map_[int_value]  # type: ignore[return-value]
