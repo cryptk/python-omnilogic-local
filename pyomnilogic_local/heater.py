@@ -187,6 +187,23 @@ class Heater(OmniEquipment[MSPVirtualHeater, TelemetryVirtualHeater]):
         """Returns whether the heater is currently enabled (from telemetry)."""
         return self.telemetry.enabled
 
+    @property
+    def supports_cooling(self) -> bool:
+        """Return True if any physical heater equipment supports cooling."""
+        return any(
+            heater_equip.supports_cooling is True
+            for _, _, heater_equip in self.heater_equipment.items()
+        )
+
+    @property
+    def cooling_heater_equipment(self) -> tuple[HeaterEquipment, ...]:
+        """Return physical heater equipment that supports cooling."""
+        return tuple(
+            heater_equip
+            for _, _, heater_equip in self.heater_equipment.items()
+            if heater_equip.supports_cooling is True
+        )
+
     @control_method
     async def turn_on(self) -> None:
         """Turn the heater on (enables it).
@@ -282,20 +299,3 @@ class Heater(OmniEquipment[MSPVirtualHeater, TelemetryVirtualHeater]):
 
         # Always use Fahrenheit as that's what the OmniLogic system uses internally
         await self._api.async_set_solar_heater(self.bow_id, self.system_id, temperature)
-
-    @property
-    def supports_cooling(self) -> bool:
-        """Return True if any physical heater equipment supports cooling."""
-        return any(
-            heater_equip.supports_cooling is True
-            for _, _, heater_equip in self.heater_equipment.items()
-        )
-
-    @property
-    def cooling_heater_equipment(self) -> tuple[HeaterEquipment, ...]:
-        """Return physical heater equipment that supports cooling."""
-        return tuple(
-            heater_equip
-            for _, _, heater_equip in self.heater_equipment.items()
-            if heater_equip.supports_cooling is True
-        )
