@@ -9,7 +9,8 @@ from pyomnilogic_local.models.chlorinator_diagnostics import ChlorinatorMeasurem
 from pyomnilogic_local.models.filter_diagnostics import FilterDiagnostics
 from pyomnilogic_local.models.mspconfig import MSPConfig
 from pyomnilogic_local.models.telemetry import Telemetry
-from pyomnilogic_local.omnitypes import ColorLogicBrightness, ColorLogicSpeed, MessageType
+from pyomnilogic_local.omnitypes import ColorLogicBrightness, ColorLogicSpeed, HeaterMode, MessageType
+from pyomnilogic_local.util import is_unknown_member
 
 from .constants import (
     DEFAULT_CONTROLLER_PORT,
@@ -25,7 +26,7 @@ from .exceptions import OmniValidationError
 from .protocol import OmniLogicProtocol
 
 if TYPE_CHECKING:
-    from pyomnilogic_local.omnitypes import HeaterMode, LightShows
+    from pyomnilogic_local.omnitypes import LightShows
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -391,7 +392,7 @@ class OmniLogicAPI:
         equipment_id: int,
         mode: HeaterMode,
     ) -> None:
-        """Set what mode (Heat/Cool/Auto) the heater should use.
+        """Set what mode (Heat/Cool/Auto/Off) the heater should use.
 
         Args:
             pool_id (int): The Pool/BodyOfWater ID that you want to address
@@ -400,7 +401,14 @@ class OmniLogicAPI:
 
         Returns:
             None
+
+        Raises:
+            OmniValidationError: If mode is not a declared HeaterMode member.
         """
+        if not isinstance(mode, HeaterMode) or is_unknown_member(mode):
+            msg = "mode must be a declared HeaterMode member (HEATING, COOLING, AUTO, or OFF)"
+            raise OmniValidationError(msg)
+
         body_element = ET.Element("Request", {"xmlns": XML_NAMESPACE})
 
         name_element = ET.SubElement(body_element, "Name")

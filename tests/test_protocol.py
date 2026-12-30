@@ -594,44 +594,72 @@ async def test_receive_file_decompresses_data() -> None:
     assert result == original.decode("utf-8")
 
 
-@pytest.mark.asyncio
-async def test_receive_file_decompresses_data_with_protocol_padding() -> None:
-    """Test that valid compressed trailers are not removed with protocol padding."""
-    protocol = OmniLogicProtocol()
-
-    original = b""
-    compressed_data = b""
+@pytest.fixture
+def null_ending_compressed_payload() -> tuple[bytes, bytes]:
+    """Create a compressed stream whose last null byte belongs to its trailer."""
     for value in range(256):
         candidate = b"<STATUS/>" + b"a" * value
         compressed_candidate = zlib.compress(candidate)
         if compressed_candidate.endswith(b"\x00"):
-            original = candidate
-            compressed_data = compressed_candidate
-            break
-    else:
-        pytest.fail("Could not create a zlib stream ending in a null byte")
+            return candidate, compressed_candidate
+    pytest.fail("Could not create a zlib stream ending in a null byte")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("padding_size", [0, 3], ids=["unpadded", "padded"])
+@pytest.mark.parametrize("split_layout", ["single-block", "header", "body", "trailer", "three-blocks"])
+async def test_receive_file_decompresses_data_with_protocol_padding(
+    null_ending_compressed_payload: tuple[bytes, bytes], split_layout: str, padding_size: int
+) -> None:
+    """Reassemble compressed blocks exactly to MsgSize while preserving a null-ending trailer."""
+    protocol = OmniLogicProtocol()
+    original, compressed_data = null_ending_compressed_payload
+    split_points = {
+        "single-block": (),
+        "header": (1,),
+        "body": (len(compressed_data) // 2,),
+        "trailer": (len(compressed_data) - 1,),
+        "three-blocks": (2, len(compressed_data) - 4),
+    }[split_layout]
+    boundaries = (0, *split_points, len(compressed_data))
+    fragments = [compressed_data[start:end] for start, end in zip(boundaries[:-1], boundaries[1:], strict=True)]
 
     leadmsg_payload = (
         '<?xml version="1.0" encoding="UTF-8" ?><Response xmlns="http://nextgen.hayward.com/api"><Name>LeadMessage</Name><Parameters>'
         '<Parameter name="SourceOpId" dataType="int">1003</Parameter>'
         f'<Parameter name="MsgSize" dataType="int">{len(compressed_data)}</Parameter>'
-        '<Parameter name="MsgBlockCount" dataType="int">1</Parameter><Parameter name="Type" dataType="int">0</Parameter></Parameters>'
+        f'<Parameter name="MsgBlockCount" dataType="int">{len(fragments)}</Parameter>'
+        '<Parameter name="Type" dataType="int">0</Parameter></Parameters>'
         "</Response>"
     )
     leadmsg = OmniLogicMessage(100, MessageType.MSP_LEADMESSAGE, payload=leadmsg_payload)
     leadmsg.compressed = True
 
-    block = OmniLogicMessage(101, MessageType.MSP_BLOCKMESSAGE)
-    block.payload = b"\x00" * 8 + compressed_data + b"\x00" * 3
-
-    await protocol._receive_queue.put(leadmsg)
-    await protocol._receive_queue.put(block)
+    await protocol._receive_queue.put(OmniLogicMessage.from_bytes(bytes(leadmsg)))
+    for index, fragment in enumerate(fragments, start=1):
+        block = OmniLogicMessage(100 + index, MessageType.MSP_BLOCKMESSAGE)
+        block.payload = b"\x00" * 8 + fragment
+        if index == len(fragments):
+            block.payload += b"\x00" * padding_size
+        await protocol._receive_queue.put(OmniLogicMessage.from_bytes(bytes(block)))
 
     raw_data, compressed = await protocol._receive_response()
 
     assert raw_data == compressed_data
+    assert raw_data.endswith(b"\x00")
     assert compressed is True
     assert protocol._decode_payload(raw_data, compressed) == original.decode()
+
+
+@pytest.mark.parametrize("padding_size", [0, 3], ids=["unpadded", "padded"])
+def test_decode_null_ending_compressed_payload(null_ending_compressed_payload: tuple[bytes, bytes], padding_size: int) -> None:
+    """Decode a compressed stream without stripping valid trailer bytes along with padding."""
+    protocol = OmniLogicProtocol()
+    original, compressed_data = null_ending_compressed_payload
+
+    result = protocol._decode_payload(compressed_data + b"\x00" * padding_size, compressed=True)
+
+    assert result == original.decode()
 
 
 @pytest.mark.asyncio
@@ -675,6 +703,38 @@ async def test_receive_file_fragmented_response() -> None:
 
     assert raw_data == b"first_partsecond_part"
     assert compressed is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("padding_size", [0, 3], ids=["unpadded", "padded"])
+async def test_receive_file_fragmented_uncompressed_response_boundary(padding_size: int) -> None:
+    """Trim padding to MsgSize and decode UTF-8 only after joining all blocks."""
+    protocol = OmniLogicProtocol()
+    original = "<STATUS><Temperature>80°F</Temperature></STATUS>"
+    payload = original.encode("utf-8")
+    split_point = payload.index("°".encode("utf-8")) + 1
+    fragments = [payload[:split_point], payload[split_point:]]
+    leadmsg_payload = (
+        '<?xml version="1.0" encoding="UTF-8" ?><Response xmlns="http://nextgen.hayward.com/api"><Name>LeadMessage</Name><Parameters>'
+        '<Parameter name="SourceOpId" dataType="int">1003</Parameter>'
+        f'<Parameter name="MsgSize" dataType="int">{len(payload)}</Parameter>'
+        '<Parameter name="MsgBlockCount" dataType="int">2</Parameter>'
+        '<Parameter name="Type" dataType="int">0</Parameter></Parameters></Response>'
+    )
+    leadmsg = OmniLogicMessage(100, MessageType.MSP_LEADMESSAGE, payload=leadmsg_payload)
+    await protocol._receive_queue.put(OmniLogicMessage.from_bytes(bytes(leadmsg)))
+    for index, fragment in enumerate(fragments, start=1):
+        block = OmniLogicMessage(100 + index, MessageType.MSP_BLOCKMESSAGE)
+        block.payload = b"\x00" * 8 + fragment
+        if index == len(fragments):
+            block.payload += b"\x00" * padding_size
+        await protocol._receive_queue.put(OmniLogicMessage.from_bytes(bytes(block)))
+
+    raw_data, compressed = await protocol._receive_response()
+
+    assert raw_data == payload
+    assert compressed is False
+    assert protocol._decode_payload(raw_data, compressed) == original
 
 
 @pytest.mark.asyncio

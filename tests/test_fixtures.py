@@ -15,15 +15,21 @@ import json
 import pathlib
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
+from xml.etree import ElementTree as ET
 
 import pytest
 
+from pyomnilogic_local.api.api import OmniLogicAPI
+from pyomnilogic_local.api.constants import XML_NAMESPACE
+from pyomnilogic_local.api.exceptions import OmniConnectionError, OmniTimeoutError, OmniValidationError
 from pyomnilogic_local.collections import EquipmentDict
 from pyomnilogic_local.heater import Heater
 from pyomnilogic_local.models.mspconfig import MSPConfig, MSPVirtualHeater
 from pyomnilogic_local.models.telemetry import Telemetry, TelemetryHeater, TelemetryVirtualHeater
-from pyomnilogic_local.omnitypes import BackyardState, HeaterMode, HeaterState, HeaterWhyOn, OmniType
+from pyomnilogic_local.omnilogic import OmniLogic, OmniLogicConfig
+from pyomnilogic_local.omnitypes import BackyardState, HeaterMode, HeaterState, HeaterWhyOn, MessageType, OmniType
+from pyomnilogic_local.util import OmniEquipmentNotInitializedError, OmniEquipmentNotReadyError
 
 if TYPE_CHECKING:
     from pyomnilogic_local._base import OmniEquipment
@@ -92,8 +98,13 @@ def make_heater_equipment_data(system_id: int, name: str, *, supports_cooling: b
     }
 
 
-def make_heater() -> Heater:
-    """Create a virtual heater with one cooling-capable and one heat-only unit."""
+def make_heater(heater_equipment_data: list[dict[str, Any]] | None = None) -> Heater:
+    """Create a virtual heater with configurable physical equipment."""
+    if heater_equipment_data is None:
+        heater_equipment_data = [
+            make_heater_equipment_data(21, "Heat Pump", supports_cooling=True),
+            make_heater_equipment_data(22, "Gas Heater", supports_cooling=False),
+        ]
     heater_config = MSPVirtualHeater.model_validate(
         {
             "System-Id": 20,
@@ -102,10 +113,7 @@ def make_heater() -> Heater:
             "Current-Set-Point": 80,
             "Max-Settable-Water-Temp": 104,
             "Min-Settable-Water-Temp": 65,
-            "Operation": [
-                {OmniType.HEATER_EQUIP: make_heater_equipment_data(21, "Heat Pump", supports_cooling=True)},
-                {OmniType.HEATER_EQUIP: make_heater_equipment_data(22, "Gas Heater", supports_cooling=False)},
-            ],
+            "Operation": [{OmniType.HEATER_EQUIP: equipment_data} for equipment_data in heater_equipment_data],
         },
     )
     heater_config.propagate_bow_id(7)
@@ -122,9 +130,9 @@ def make_heater() -> Heater:
         },
     )
     physical_telemetry = {
-        system_id: TelemetryHeater.model_validate(
+        equipment_data["System-Id"]: TelemetryHeater.model_validate(
             {
-                "@systemId": system_id,
+                "@systemId": equipment_data["System-Id"],
                 "@heaterState": HeaterState.OFF,
                 "@temp": 78,
                 "@enable": True,
@@ -132,7 +140,7 @@ def make_heater() -> Heater:
                 "@maintainFor": 24,
             },
         )
-        for priority, system_id in enumerate((21, 22), start=1)
+        for priority, equipment_data in enumerate(heater_equipment_data, start=1)
     }
 
     def get_telem(system_id: int) -> TelemetryVirtualHeater | TelemetryHeater | None:
@@ -156,14 +164,40 @@ class TestHeaterControls:
     """Tests for Heater behavior using fixture-style equipment data."""
 
     @pytest.mark.asyncio
-    async def test_heater_set_mode(self) -> None:
-        """Test set_mode calls the heater mode API with the BoW and virtual heater IDs."""
+    @pytest.mark.parametrize(
+        ("mode", "wire_value"),
+        [
+            (HeaterMode.HEATING, "0"),
+            (HeaterMode.COOLING, "1"),
+            (HeaterMode.AUTO, "2"),
+            (HeaterMode.OFF, "3"),
+        ],
+        ids=["heating", "cooling", "auto", "off"],
+    )
+    async def test_heater_set_mode_generates_command_and_marks_telemetry_dirty(self, mode: HeaterMode, wire_value: str) -> None:
+        """Send each supported mode through the real API and request a telemetry refresh."""
         heater = make_heater()
-        heater._api.async_set_heater_mode = AsyncMock()  # type: ignore[method-assign,union-attr]
+        api = OmniLogicAPI("controller.invalid")
+        heater._omni._api = api
+        assert heater._omni._telemetry_dirty is False
 
-        await heater.set_mode(HeaterMode.COOLING)
+        with patch.object(api, "async_send", new_callable=AsyncMock) as mock_send:
+            await heater.set_mode(mode)
 
-        heater._api.async_set_heater_mode.assert_called_once_with(7, 20, HeaterMode.COOLING)
+            mock_send.assert_awaited_once()
+            message_type, xml_payload = mock_send.call_args.args
+
+        assert message_type is MessageType.SET_HEATER_MODE
+        root = ET.fromstring(xml_payload)
+        assert root.tag == f"{{{XML_NAMESPACE}}}Request"
+        assert root.findtext(f"{{{XML_NAMESPACE}}}Name") == "SetUIHeaterModeCmd"
+        parameters = root.findall(f"{{{XML_NAMESPACE}}}Parameters/{{{XML_NAMESPACE}}}Parameter")
+        assert {parameter.attrib["name"]: parameter.text for parameter in parameters} == {
+            "poolId": "7",
+            "HeaterID": "20",
+            "Mode": wire_value,
+        }
+        assert heater._omni._telemetry_dirty is True
 
     def test_heater_supports_cooling_when_any_heater_equipment_supports_cooling(self) -> None:
         """Test a virtual heater supports cooling when any physical heater equipment supports it."""
@@ -182,6 +216,303 @@ class TestHeaterControls:
 
         assert len(cooling_equipment) == 1
         assert cooling_equipment[0].name == "Heat Pump"
+
+
+class TestHeaterModeGuards:
+    """Tests for rejected and failed heater mode commands."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("initially_dirty", [False, True], ids=["clean", "dirty"])
+    @pytest.mark.parametrize(
+        "mode",
+        [pytest.param(HeaterMode(99), id="unknown-mode"), pytest.param(1.9, id="fractional-number")],
+    )
+    async def test_set_mode_rejects_invalid_mode(self, mode: Any, initially_dirty: bool) -> None:
+        """Reject invalid modes through the real API without changing the dirty flag."""
+        heater = make_heater()
+        api = OmniLogicAPI("controller.invalid")
+        heater._omni._api = api
+        heater._omni._telemetry_dirty = initially_dirty
+
+        with (
+            patch.object(api, "async_send", new_callable=AsyncMock) as mock_send,
+            pytest.raises(OmniValidationError, match="mode must be a declared HeaterMode member"),
+        ):
+            await heater.set_mode(mode)
+
+        mock_send.assert_not_called()
+        assert heater._omni._telemetry_dirty is initially_dirty
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("initially_dirty", [False, True], ids=["clean", "dirty"])
+    @pytest.mark.parametrize(
+        "state",
+        [BackyardState.SERVICE_MODE, BackyardState.CONFIG_MODE, BackyardState.TIMED_SERVICE_MODE],
+        ids=["service", "configuration", "timed-service"],
+    )
+    async def test_set_mode_rejects_unready_backyard(self, state: BackyardState, initially_dirty: bool) -> None:
+        """Reject mode changes without calling the API or changing the dirty flag."""
+        heater = make_heater()
+        heater._omni.backyard.telemetry.state = state
+        heater._omni._telemetry_dirty = initially_dirty
+
+        with (
+            patch.object(heater._api, "async_set_heater_mode", new_callable=AsyncMock) as set_mode,
+            pytest.raises(OmniEquipmentNotReadyError, match="Cannot set mode: equipment is not ready"),
+        ):
+            await heater.set_mode(HeaterMode.COOLING)
+
+        set_mode.assert_not_called()
+        assert heater._omni._telemetry_dirty is initially_dirty
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("initially_dirty", [False, True], ids=["clean", "dirty"])
+    @pytest.mark.parametrize(
+        ("bow_id", "system_id"),
+        [(None, 20), (7, None), (None, None)],
+        ids=["missing-bow-id", "missing-heater-id", "missing-both-ids"],
+    )
+    async def test_set_mode_rejects_missing_identifiers(
+        self, monkeypatch: pytest.MonkeyPatch, bow_id: int | None, system_id: int | None, initially_dirty: bool
+    ) -> None:
+        """Reject missing identifiers before calling the API and preserve the dirty flag."""
+        heater = make_heater()
+        monkeypatch.setattr(heater.mspconfig, "bow_id", bow_id)
+        monkeypatch.setattr(heater.mspconfig, "system_id", system_id)
+        heater._omni._telemetry_dirty = initially_dirty
+
+        with (
+            patch.object(heater._api, "async_set_heater_mode", new_callable=AsyncMock) as set_mode,
+            pytest.raises(OmniEquipmentNotInitializedError, match="Cannot set heater mode: bow_id or system_id is None"),
+        ):
+            await heater.set_mode(HeaterMode.COOLING)
+
+        set_mode.assert_not_called()
+        assert heater._omni._telemetry_dirty is initially_dirty
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("initially_dirty", [False, True], ids=["clean", "dirty"])
+    @pytest.mark.parametrize("error_type", [OmniConnectionError, OmniTimeoutError], ids=["connection-error", "timeout"])
+    async def test_set_mode_propagates_api_failure(self, error_type: type[Exception], initially_dirty: bool) -> None:
+        """Propagate API failures through the real mode command and preserve the dirty flag."""
+        heater = make_heater()
+        api = OmniLogicAPI("controller.invalid")
+        heater._omni._api = api
+        heater._omni._telemetry_dirty = initially_dirty
+        error = error_type("Heater mode command failed")
+
+        with (
+            patch.object(api, "async_send", new_callable=AsyncMock, side_effect=error) as mock_send,
+            pytest.raises(error_type) as exc_info,
+        ):
+            await heater.set_mode(HeaterMode.COOLING)
+
+        mock_send.assert_awaited_once()
+        assert exc_info.value is error
+        assert heater._omni._telemetry_dirty is initially_dirty
+
+
+@pytest.mark.parametrize("method_name", ["set_temperature", "set_solar_temperature"], ids=["heater", "solar"])
+class TestHeaterTemperatureControls:
+    """Tests for normal and solar setpoints using equipment-specific limits."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("min_temp", "max_temp", "temperature"),
+        [
+            pytest.param(65, 104, 65, id="minimum"),
+            pytest.param(65, 104, 80, id="within-range"),
+            pytest.param(65, 104, 104, id="maximum"),
+            pytest.param(70, 90, 70, id="custom-minimum"),
+            pytest.param(70, 90, 80, id="within-custom-range"),
+            pytest.param(70, 90, 90, id="custom-maximum"),
+        ],
+    )
+    async def test_temperature_generates_command(self, method_name: str, min_temp: int, max_temp: int, temperature: int) -> None:
+        """Send valid Fahrenheit setpoints through the real API, including both boundaries."""
+        heater = make_heater()
+        heater.mspconfig.min_temp = min_temp
+        heater.mspconfig.max_temp = max_temp
+        api = OmniLogicAPI("controller.invalid")
+        heater._omni._api = api
+        assert heater._omni._telemetry_dirty is False
+
+        with patch.object(api, "async_send", new_callable=AsyncMock) as mock_send:
+            await getattr(heater, method_name)(temperature)
+
+            mock_send.assert_awaited_once()
+            message_type, xml_payload = mock_send.call_args.args
+
+        expected_message_type, expected_command = {
+            "set_temperature": (MessageType.SET_HEATER, "SetUIHeaterCmd"),
+            "set_solar_temperature": (MessageType.SET_SOLAR_SETPOINT, "SetUISolarSetPointCmd"),
+        }[method_name]
+        assert message_type is expected_message_type
+        root = ET.fromstring(xml_payload)
+        assert root.tag == f"{{{XML_NAMESPACE}}}Request"
+        assert root.findtext(f"{{{XML_NAMESPACE}}}Name") == expected_command
+        parameters = root.findall(f"{{{XML_NAMESPACE}}}Parameters/{{{XML_NAMESPACE}}}Parameter")
+        assert {parameter.attrib["name"]: parameter.text for parameter in parameters} == {
+            "poolId": "7",
+            "HeaterID": "20",
+            "Temp": str(temperature),
+        }
+        temp_parameter = root.find(f"{{{XML_NAMESPACE}}}Parameters/{{{XML_NAMESPACE}}}Parameter[@name='Temp']")
+        assert temp_parameter is not None
+        assert temp_parameter.get("unit") == "F"
+        assert temp_parameter.get("dataType") == "int"
+        assert heater._omni._telemetry_dirty is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("initially_dirty", [False, True], ids=["clean", "dirty"])
+    @pytest.mark.parametrize(
+        ("min_temp", "max_temp", "temperature"),
+        [
+            pytest.param(65, 104, 64, id="below-minimum"),
+            pytest.param(65, 104, 105, id="above-maximum"),
+            pytest.param(70, 90, 69, id="below-custom-minimum"),
+            pytest.param(70, 90, 91, id="above-custom-maximum"),
+        ],
+    )
+    async def test_temperature_rejects_out_of_range(
+        self, method_name: str, min_temp: int, max_temp: int, temperature: int, initially_dirty: bool
+    ) -> None:
+        """Reject out-of-range setpoints without sending or changing the dirty flag."""
+        heater = make_heater()
+        heater.mspconfig.min_temp = min_temp
+        heater.mspconfig.max_temp = max_temp
+        api = OmniLogicAPI("controller.invalid")
+        heater._omni._api = api
+        heater._omni._telemetry_dirty = initially_dirty
+
+        with (
+            patch.object(api, "async_send", new_callable=AsyncMock) as mock_send,
+            pytest.raises(ValueError, match="outside valid range"),
+        ):
+            await getattr(heater, method_name)(temperature)
+
+        mock_send.assert_not_called()
+        assert heater._omni._telemetry_dirty is initially_dirty
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("initially_dirty", [False, True], ids=["clean", "dirty"])
+    @pytest.mark.parametrize(
+        ("bow_id", "system_id"),
+        [(None, 20), (7, None), (None, None)],
+        ids=["missing-bow-id", "missing-heater-id", "missing-both-ids"],
+    )
+    async def test_temperature_rejects_missing_identifiers(
+        self, monkeypatch: pytest.MonkeyPatch, method_name: str, bow_id: int | None, system_id: int | None, initially_dirty: bool
+    ) -> None:
+        """Reject missing identifiers without sending or changing the dirty flag."""
+        heater = make_heater()
+        monkeypatch.setattr(heater.mspconfig, "bow_id", bow_id)
+        monkeypatch.setattr(heater.mspconfig, "system_id", system_id)
+        api = OmniLogicAPI("controller.invalid")
+        heater._omni._api = api
+        heater._omni._telemetry_dirty = initially_dirty
+
+        with (
+            patch.object(api, "async_send", new_callable=AsyncMock) as mock_send,
+            pytest.raises(OmniEquipmentNotInitializedError, match="bow_id or system_id is None"),
+        ):
+            await getattr(heater, method_name)(80)
+
+        mock_send.assert_not_called()
+        assert heater._omni._telemetry_dirty is initially_dirty
+
+
+class TestHeaterCooling:
+    """Tests for cooling capability discovery and configuration refreshes."""
+
+    @pytest.mark.parametrize(
+        ("capability_fields", "expected_cooling_ids"),
+        [
+            pytest.param([{"SupportsCooling": False}, {"SupportsCooling": False}], (), id="heat-only"),
+            pytest.param([{}], (), id="missing-flag"),
+            pytest.param([{"SupportsCooling": None}], (), id="null-flag"),
+            pytest.param([], (), id="no-equipment"),
+            pytest.param(
+                [{"SupportsCooling": True}, {"SupportsCooling": True}, {"SupportsCooling": False}, {}],
+                (21, 22),
+                id="multiple-cooling-units",
+            ),
+            pytest.param([{}, {"SupportsCooling": False}, {"SupportsCooling": True}], (23,), id="cooling-unit-last"),
+        ],
+    )
+    def test_cooling_capabilities(
+        self, capability_fields: list[dict[str, bool | None]], expected_cooling_ids: tuple[int, ...]
+    ) -> None:
+        """Report only explicitly cooling-capable units from parsed configuration."""
+        equipment_data = []
+        for system_id, fields in enumerate(capability_fields, start=21):
+            data = make_heater_equipment_data(system_id, f"Heater {system_id}", supports_cooling=False)
+            del data["SupportsCooling"]
+            data.update(fields)
+            equipment_data.append(data)
+        heater = make_heater(equipment_data)
+
+        assert len(heater.heater_equipment) == len(capability_fields)
+        for equipment, fields in zip(heater.heater_equipment, capability_fields, strict=True):
+            assert equipment.supports_cooling is fields.get("SupportsCooling")
+        assert heater.supports_cooling is bool(expected_cooling_ids)
+        cooling_equipment = heater.cooling_heater_equipment
+        assert isinstance(cooling_equipment, tuple)
+        assert tuple(equipment.system_id for equipment in cooling_equipment) == expected_cooling_ids
+        for equipment in cooling_equipment:
+            assert equipment is heater.heater_equipment[equipment.system_id]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("initial_cooling", "refreshed_cooling"),
+        [
+            pytest.param(False, True, id="gains-cooling"),
+            pytest.param(True, False, id="loses-cooling"),
+            pytest.param(True, None, id="capability-becomes-unknown"),
+            pytest.param(None, True, id="unknown-gains-cooling"),
+        ],
+    )
+    async def test_cooling_capabilities_after_refresh(self, initial_cooling: bool | None, refreshed_cooling: bool | None) -> None:
+        """Expose changed cooling capabilities after a public controller refresh."""
+        fixture_data = load_fixture("issue-144.json")
+        initial_config = MSPConfig.load_xml(fixture_data["mspconfig"])
+        assert initial_config.backyard.bow is not None
+        initial_heater = initial_config.backyard.bow[0].heater
+        assert initial_heater is not None
+        assert initial_heater.heater_equipment is not None
+        initial_heater.heater_equipment[0].supports_cooling = initial_cooling
+
+        refreshed_config = initial_config.model_copy(deep=True)
+        assert refreshed_config.backyard.bow is not None
+        refreshed_heater = refreshed_config.backyard.bow[0].heater
+        assert refreshed_heater is not None
+        assert refreshed_heater.heater_equipment is not None
+        refreshed_heater.heater_equipment[0].supports_cooling = refreshed_cooling
+
+        omni = OmniLogic(OmniLogicConfig(host="controller.invalid"))
+        with (
+            patch.object(omni._api, "async_get_telemetry", new_callable=AsyncMock) as get_telemetry,
+            patch.object(omni._api, "async_get_mspconfig", new_callable=AsyncMock) as get_mspconfig,
+        ):
+            get_telemetry.return_value = Telemetry.load_xml(fixture_data["telemetry"])
+            get_mspconfig.side_effect = [initial_config, refreshed_config]
+
+            await omni.refresh(force_telemetry=True, force_mspconfig=True)
+            heater = omni.backyard.bow[3].heater
+            assert heater is not None
+            assert heater.supports_cooling is (initial_cooling is True)
+            assert tuple(equipment.system_id for equipment in heater.cooling_heater_equipment) == (
+                (16,) if initial_cooling is True else ()
+            )
+
+            await omni.refresh(force_telemetry=True, force_mspconfig=True)
+            heater = omni.backyard.bow[3].heater
+            assert heater is not None
+            assert heater.heater_equipment[16].supports_cooling is refreshed_cooling
+            assert heater.supports_cooling is (refreshed_cooling is True)
+            assert tuple(equipment.system_id for equipment in heater.cooling_heater_equipment) == (
+                (16,) if refreshed_cooling is True else ()
+            )
 
 
 class TestIssue144:
