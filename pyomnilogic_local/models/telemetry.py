@@ -491,12 +491,13 @@ class Telemetry(BaseModel):
     via async_get_telemetry() and should be refreshed periodically to get current values.
 
     All equipment collections except backyard and bow are optional and will be None
-    if no equipment of that type exists in the system.
+    if no equipment of that type exists in the system. In Service Mode the controller only
+    reports the backyard, so bow is empty and the other collections are None.
 
     Fields:
         version: Telemetry format version from controller
         backyard: System-wide state (always present)
-        bow: Bodies of water telemetry (always present, one or more)
+        bow: Bodies of water telemetry (one or more, empty in Service Mode)
         chlorinator: Salt chlorinator telemetry (optional)
         colorlogic_light: LED light telemetry (optional)
         csad: Chemistry controller telemetry (optional)
@@ -514,7 +515,7 @@ class Telemetry(BaseModel):
 
     version: str = Field(alias="@version")
     backyard: TelemetryBackyard = Field(alias="Backyard")
-    bow: list[TelemetryBoW] = Field(alias="BodyOfWater")
+    bow: list[TelemetryBoW] = Field(alias="BodyOfWater", default_factory=list)
     chlorinator: list[TelemetryChlorinator] | None = Field(alias="Chlorinator", default=None)
     colorlogic_light: list[TelemetryColorLogicLight] | None = Field(alias="ColorLogic-Light", default=None)
     csad: list[TelemetryCSAD] | None = Field(alias="CSAD", default=None)
